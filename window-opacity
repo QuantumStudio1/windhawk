@@ -1,0 +1,396 @@
+/ ==WindhawkMod==
+// @id              window-opacity
+// @name            Window Opacity for Apps and Games
+// @description     Translucent desktop apps with solid games and selected websites.
+// @version         1.0.0
+// @author          QuantumStudio1
+// @github          https://github.com/QuantumStudio1
+// @include         explorer.exe
+// @architecture    x86-64
+// @compilerOptions -lole32 -loleaut32 -luuid -ldwmapi -luser32
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Window Opacity for Apps and Games
+
+Regular windows use 65% opacity by default. Games and listed sites keep
+their original appearance. Press **Ctrl+Alt+F10** to pause or resume.
+
+- In Settings, add unrecognized games to **Additional solid apps** by
+  executable name. For example, enter "GameOne.exe;GameTwo.exe".
+- **Solid sites** matches domain names and their subdomains. The selected
+  tab controls the whole browser window, including its frame. Separate
+  browser windows can have different opacity. Desktop apps like Spotify
+  and Discord follow the regular opacity setting.
+- Site matching checks the current browser document URL or address bar
+  locally using Windows accessibility APIs. No addresses are saved or sent.
+  Clear Solid sites to disable the browser checks. Browsers that do not
+  expose a usable address fall back to regular opacity.
+- Game detection uses file names, game install folders and window classes.
+  Steam tools and some game-engine apps may be detected as games.
+- Elevated, protected, custom-layered and incompatible windows may be
+  unaffected. The mod skips desktop surfaces, the taskbar and overlays.
+- This mod runs in the Explorer shell. It uses no game hooks. Run only one
+  window opacity utility at a time. Disabling the mod restores windows it owns.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- opacity: 65
+  $name: Regular window opacity (%)
+  $description: Choose 40 through 100. Set 100 to restore normal windows.
+- detectGames: true
+  $name: Keep recognized games opaque
+- solidApps: ""
+  $name: Additional solid apps
+  $description: Separate executable names with semicolons. ExampleGame.exe;OtherGame.exe
+- solidSites: "crunchyroll.com;youtube.com;youtu.be;youtube-nocookie.com;netflix.com;discord.com;discord.gg;discordapp.com;roblox.com;spotify.com"
+  $name: Solid sites
+  $description: Separate domains with semicolons. Include the base domain without a scheme or slash. Leave blank to disable site checks.
+- toggle: true
+  $name: Use Ctrl+Alt+F10 to pause or resume
+*/
+// ==/WindhawkModSettings==
+
+#include <windows.h>
+#include <dwmapi.h>
+#include <uiautomation.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <cwctype>
+#include <string>
+#include <vector>
+using Microsoft::WRL::ComPtr;
+using std::wstring;
+
+namespace Sites {
+[[maybe_unused]] const wchar_t* const defaults = L"crunchyroll.com;youtube.com;youtu.be;youtube-nocookie.com;netflix.com;discord.com;discord.gg;discordapp.com;roblox.com;spotify.com";
+wstring lower(wstring v) {
+    for(auto& ch:v) ch=std::towlower(ch);
+    return v;
+}
+std::vector<wstring> split(const wstring& s) {
+    std::vector<wstring> result;
+    for(size_t i=0;i<s.size();) {
+        size_t n=s.find_first_of(L";,\n",i);
+        wstring item=lower(s.substr(i,n-i));
+        size_t first=item.find_first_not_of(L" \r\t");
+        if(first!=wstring::npos) result.push_back(item.substr(first,item.find_last_not_of(L" \r\t")-first+1));
+        if(n==wstring::npos)break;
+        i=n+1;
+    }
+    return result;
+}
+bool browser(const wstring& name) {
+    for(auto b:{L"msedge.exe",L"chrome.exe",L"brave.exe",L"firefox.exe",L"opera.exe",L"vivaldi.exe",L"zen.exe",L"librewolf.exe",L"chromium.exe",L"floorp.exe",L"arc.exe"})
+        if(name==b) return true;
+    return false;
+}
+wstring host(wstring value) {
+    auto n=value.find(L"://");
+    if(n!=wstring::npos) {
+        auto scheme=lower(value.substr(0,n));
+        if(scheme!=L"https" && scheme!=L"http") return {};
+        value.erase(0,n+3);
+    }
+    value=value.substr(0,value.find_first_of(L"/?#"));
+    if(value.find(L'@')!=wstring::npos) value.erase(0,value.rfind(L'@')+1);
+    value=value.substr(0,value.find(L':'));
+    if(!value.empty() && value.back()==L'.')value.pop_back();
+    if(value.find_first_of(L" \t\r\n")!=wstring::npos || value.find(L'.')==wstring::npos) return {};
+    return lower(value);
+}
+bool matches(const wstring& h, const std::vector<wstring>& domains) {
+    for(const auto& d:domains)
+        if(h==d || h.ends_with(L"."+d)) return true;
+    return false;
+}
+ComPtr<IUIAutomation2> createClient() {
+    ComPtr<IUIAutomation2> u;
+    if(SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation8),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&u)))) {
+        u->put_ConnectionTimeout(700);
+        u->put_TransactionTimeout(700);
+    }
+    return u;
+}
+// Only inspect the browser's top-level document URL or identified address bar.
+// Never inspect page text, input fields, history, or network traffic.
+wstring readHost(IUIAutomationElement* el) {
+    if(!el) return {};
+    for(auto id:{UIA_ValueValuePropertyId,UIA_LegacyIAccessibleValuePropertyId}) {
+        VARIANT v{};
+        wstring result;
+        if(SUCCEEDED(el->GetCurrentPropertyValue(id,&v)) && v.vt==VT_BSTR && v.bstrVal)
+            result=host(v.bstrVal);
+        VariantClear(&v);
+        if(!result.empty())return result;
+    }
+    return {};
+}
+wstring selected(IUIAutomation* u, HWND h) {
+    if(!u) return {};
+    ComPtr<IUIAutomationElement> root,doc;
+    if(FAILED(u->ElementFromHandle(h,&root)) || !root) return {};
+    VARIANT type{}; type.vt=VT_I4; type.lVal=UIA_DocumentControlTypeId;
+    ComPtr<IUIAutomationCondition> cond;
+    if(SUCCEEDED(u->CreatePropertyCondition(UIA_ControlTypePropertyId,type,&cond)) && cond) {
+        root->FindFirst(TreeScope_Descendants,cond.Get(),&doc);
+        auto value=readHost(doc.Get());
+        if(!value.empty())return value;
+    }
+    // Limit the fallback to browser chrome outside the web document.
+    ComPtr<IUIAutomationTreeWalker> walker;
+    if(FAILED(u->get_ControlViewWalker(&walker)) || !walker)return {};
+    std::vector<ComPtr<IUIAutomationElement>> queue{root};
+    for(size_t i=0;i<queue.size() && i<140;i++) {
+        ComPtr<IUIAutomationElement> child;
+        walker->GetFirstChildElement(queue[i].Get(),&child);
+        while(child && queue.size()<160) {
+            CONTROLTYPEID t=0;
+            child->get_CurrentControlType(&t);
+            if(t==UIA_EditControlTypeId) {
+                BSTR cls=nullptr,id=nullptr,label=nullptr;
+                child->get_CurrentClassName(&cls);
+                child->get_CurrentAutomationId(&id);
+                child->get_CurrentName(&label);
+                wstring c=cls?cls:L"", a=id?id:L"", n=label?label:L"";
+                SysFreeString(cls); SysFreeString(id); SysFreeString(label);
+                if(c==L"Chrome_OmniboxView" || a==L"urlbar-input" || a==L"addressEditBox" ||
+                   n==L"Address and search bar" || n==L"Search or enter web address")
+                    return readHost(child.Get());
+            } else if(t!=UIA_DocumentControlTypeId && t!=UIA_TabControlTypeId &&
+                      t!=UIA_ListControlTypeId && t!=UIA_MenuControlTypeId)queue.push_back(child);
+            ComPtr<IUIAutomationElement> next;
+            walker->GetNextSiblingElement(child.Get(),&next);
+            child=next;
+        }
+    }
+    return {};
+}
+}
+
+#include <unordered_map>
+
+namespace {
+using namespace Sites;
+struct Options {
+    int opacity=65;
+    bool games=true,hotkey=true;
+    std::vector<wstring> apps,domains;
+};
+std::vector<wstring> getList(PCWSTR key) {
+    PCWSTR raw=Wh_GetStringSetting(key);
+    auto v=split(raw?raw:L"");
+    if(raw)Wh_FreeStringSetting(raw);
+    return v;
+}
+Options readOptions() {
+    Options s;
+    s.opacity=std::clamp(Wh_GetIntSetting(L"opacity"),40,100);
+    s.games=Wh_GetIntSetting(L"detectGames")!=0;
+    s.hotkey=Wh_GetIntSetting(L"toggle")!=0;
+    s.apps=getList(L"solidApps");
+    s.domains=getList(L"solidSites");
+    return s;
+}
+bool isGame(const wstring& path,const wstring& name,const wstring& cls) {
+    static const auto names=split(
+        L"robloxplayerbeta.exe;robloxplayer.exe;windows10universal.exe;robloxcrashhandler.exe;"
+        L"minecraft.windows.exe;minecraft.exe;vrchat.exe;ddlc.exe;fortniteclient-win64-shipping.exe;"
+        L"valorant-win64-shipping.exe;cs2.exe;overwatch.exe;gta5.exe;gta5_enhanced.exe;"
+        L"league of legends.exe;rocketleague.exe;r5apex.exe;terraria.exe;osu!.exe;osu.exe;genshinimpact.exe");
+    if(std::find(names.begin(),names.end(),name)!=names.end() ||
+       cls==L"UnityWndClass" || cls==L"UnrealWindow" || cls==L"UnrealWindowClass" ||
+       cls==L"WINDOWSCLIENT" || name.ends_with(L"-win64-shipping.exe"))return true;
+    if((name==L"javaw.exe" || name==L"java.exe") &&
+       (cls.starts_with(L"GLFW") || cls.starts_with(L"LWJGL")))return true;
+    auto has=[&](PCWSTR s){return path.find(s)!=wstring::npos;};
+    return (has(L"\\steamapps\\common\\") && !has(L"\\wallpaper_engine\\") && !has(L"\\vtube studio\\")) ||
+           has(L"\\xboxgames\\") || has(L"\\gog galaxy\\games\\") || has(L"\\gog games\\") ||
+           has(L"\\ubisoft game launcher\\games\\") || has(L"\\riot games\\valorant\\") ||
+           (has(L"\\epic games\\") && !has(L"\\launcher\\") && !has(L"\\ue_"));
+}
+bool eligible(HWND h) {
+    if(!IsWindowVisible(h)||IsIconic(h))return false;
+    DWORD style=GetWindowLongW(h,GWL_STYLE),ex=GetWindowLongW(h,GWL_EXSTYLE);
+    if((style&WS_CHILD) || (ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT)))return false;
+    if(!(style&(WS_CAPTION|WS_THICKFRAME|WS_SYSMENU)) && !(ex&WS_EX_APPWINDOW))return false;
+    if(GetClassLongW(h,GCL_STYLE)&(CS_OWNDC|CS_CLASSDC))return false;
+    DWORD cloak=0;
+    DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak));
+    return !cloak;
+}
+wstring processPath(DWORD pid) {
+    HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!p)return {};
+    wchar_t buf[2048];DWORD n=2048;
+    BOOL ok=QueryFullProcessImageNameW(p,0,buf,&n);
+    CloseHandle(p);
+    return ok?lower(wstring(buf,n)):wstring{};
+}
+struct Window {
+    DWORD pid=0,tid=0;
+    bool skip=false,web=false,solid=false,owned=false,wasLayered=false;
+    int misses=0;
+    BYTE last=0;
+    COLORREF originalColor=0;
+    bool same(HWND h) const {
+        DWORD p=0;
+        return GetWindowThreadProcessId(h,&p)==tid && p==pid;
+    }
+    void classify(HWND h,const Options& s) {
+        wchar_t b[256]={};
+        GetClassNameW(h,b,256);
+        wstring cls=b;
+        for(auto c:{L"Shell_TrayWnd",L"Shell_SecondaryTrayWnd",L"Progman",L"WorkerW",L"NotifyIconOverflowWindow",
+                    L"Windows.UI.Core.CoreWindow",L"TaskListThumbnailWnd",L"MultitaskingViewFrame",L"XamlExplorerHostIslandWindow",
+                    L"tooltips_class32",L"#32768",L"DV2ControlHost",L"SysShadow",L"IME",L"MSCTFIME UI",L"RainmeterMeterWindow"})
+            if(cls==c){skip=true;return;}
+        auto path=processPath(pid);
+        if(path.empty()){skip=true;return;}
+        auto name=path.substr(path.find_last_of(L"\\/")+1);
+        skip=std::find(s.apps.begin(),s.apps.end(),name)!=s.apps.end() || (s.games && isGame(path,name,cls));
+        web=!skip && !s.domains.empty() && browser(name);
+    }
+    bool unchanged(HWND h) const {
+        COLORREF c; BYTE a; DWORD f;
+        return owned && same(h) && GetLayeredWindowAttributes(h,&c,&a,&f) && f==LWA_ALPHA && a==last;
+    }
+    void removeLayer(HWND h) {
+        LONG style=GetWindowLongW(h,GWL_EXSTYLE);
+        SetWindowLongW(h,GWL_EXSTYLE,style & ~WS_EX_LAYERED);
+        RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_FRAME);
+    }
+    void restore(HWND h) {
+        if(unchanged(h)) {
+            SetLayeredWindowAttributes(h,originalColor,255,LWA_ALPHA);
+            if(!wasLayered) removeLayer(h);
+        }
+        owned=false;
+    }
+    void apply(HWND h,BYTE target) {
+        if(owned && !unchanged(h))owned=false;
+        if(owned || !same(h))return;
+        LONG style=GetWindowLongW(h,GWL_EXSTYLE);
+        wasLayered=(style&WS_EX_LAYERED)!=0;
+        if(wasLayered) {
+            DWORD flags; BYTE alpha;
+            if(!GetLayeredWindowAttributes(h,&originalColor,&alpha,&flags) || flags!=LWA_ALPHA || alpha!=255)return;
+        } else {
+            originalColor=0;
+            SetWindowLongW(h,GWL_EXSTYLE,style|WS_EX_LAYERED);
+            if(!(GetWindowLongW(h,GWL_EXSTYLE)&WS_EX_LAYERED))return;
+        }
+        if(SetLayeredWindowAttributes(h,originalColor,target,LWA_ALPHA)) {
+            owned=true;last=target;
+        } else if(!wasLayered)removeLayer(h);
+    }
+};
+HANDLE stopEvent=nullptr,settingsEvent=nullptr,worker=nullptr;
+struct Engine {
+    Options settings;
+    ComPtr<IUIAutomation2> client;
+    std::unordered_map<HWND,Window> tracked;
+    void clear() {
+        for(auto& [h,w]:tracked)w.restore(h);
+        tracked.clear();
+    }
+    ~Engine(){clear();}
+    void visit(HWND h) {
+        if(!eligible(h))return;
+        DWORD pid=0,tid=GetWindowThreadProcessId(h,&pid);
+        if(!tid || !pid)return;
+        auto [it,created]=tracked.try_emplace(h);
+        auto& w=it->second;
+        if(created || w.pid!=pid || w.tid!=tid) {
+            w=Window{};w.pid=pid;w.tid=tid;w.classify(h,settings);
+        }
+        if(w.skip)return;
+        if(w.web && client) {
+            auto domain=selected(client.Get(),h);
+            if(!domain.empty()){w.solid=matches(domain,settings.domains);w.misses=0;}
+            else if(++w.misses>=3)w.solid=false;
+        }
+        if(w.solid)w.restore(h);
+        else w.apply(h,(settings.opacity*255+50)/100);
+    }
+    void scan() {
+        for(auto it=tracked.begin();it!=tracked.end();) {
+            if(!it->second.same(it->first))it=tracked.erase(it);
+            else ++it;
+        }
+        EnumWindows([](HWND h,LPARAM data)->BOOL {
+            if(WaitForSingleObject(stopEvent,0)==WAIT_OBJECT_0)return FALSE;
+            try {reinterpret_cast<Engine*>(data)->visit(h);} catch(...) {}
+            return TRUE;
+        },reinterpret_cast<LPARAM>(this));
+    }
+};
+DWORD WINAPI run(void*) {
+    // Multiple Explorer processes may exist. Only the desktop shell manages windows.
+    DWORD owner=0;
+    for(;;) {
+        HWND shell=GetShellWindow();
+        if(shell && GetWindowThreadProcessId(shell,&owner))break;
+        if(WaitForSingleObject(stopEvent,500)!=WAIT_TIMEOUT)return 0;
+    }
+    if(owner!=GetCurrentProcessId())return 0;
+    HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    bool registered=false;
+    try {
+        Engine engine;
+        bool paused=false,reload=true;
+        HANDLE events[]={stopEvent,settingsEvent};
+        for(;;) {
+            if(reload) {
+                engine.clear();engine.settings=readOptions();
+                if(registered)UnregisterHotKey(nullptr,1);
+                registered=engine.settings.hotkey && RegisterHotKey(nullptr,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F10);
+                if(engine.settings.hotkey && !registered)Wh_Log(L"Ctrl+Alt+F10 unavailable");
+                engine.client.Reset();
+                if(SUCCEEDED(hr) && !engine.settings.domains.empty())engine.client=createClient();
+                reload=false;
+            }
+            if(!paused && engine.settings.opacity<100)engine.scan();
+            DWORD r=MsgWaitForMultipleObjects(2,events,FALSE,600,QS_HOTKEY);
+            if(r==WAIT_OBJECT_0 || r==WAIT_FAILED)break;
+            if(r==WAIT_OBJECT_0+1)reload=true;
+            if(r==WAIT_OBJECT_0+2) {
+                MSG msg;
+                while(PeekMessageW(&msg,nullptr,WM_HOTKEY,WM_HOTKEY,PM_REMOVE)) {
+                    if(msg.message==WM_HOTKEY && msg.wParam==1) {
+                        paused=!paused;
+                        if(paused)engine.clear();
+                    }
+                }
+            }
+        }
+    } catch(...) {Wh_Log(L"Opacity worker stopped");}
+    if(registered)UnregisterHotKey(nullptr,1);
+    if(SUCCEEDED(hr))CoUninitialize();
+    return 0;
+}
+} // namespace
+
+BOOL Wh_ModInit() {
+    stopEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    settingsEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if(stopEvent && settingsEvent)worker=CreateThread(nullptr,0,run,nullptr,0,nullptr);
+    if(worker)return TRUE;
+    if(stopEvent)CloseHandle(stopEvent);
+    if(settingsEvent)CloseHandle(settingsEvent);
+    stopEvent=settingsEvent=nullptr;
+    return FALSE;
+}
+void Wh_ModSettingsChanged() {
+    if(settingsEvent)SetEvent(settingsEvent);
+}
+void Wh_ModUninit() {
+    if(!worker)return;
+    SetEvent(stopEvent);
+    WaitForSingleObject(worker,INFINITE);
+    CloseHandle(worker);CloseHandle(settingsEvent);CloseHandle(stopEvent);
+    worker=settingsEvent=stopEvent=nullptr;
+}

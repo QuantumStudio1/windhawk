@@ -1,0 +1,408 @@
+// ==WindhawkMod==
+// @id              start-picture
+// @name            Start Picture
+// @description     Use a local picture as the Start button on the Windows 11 taskbar.
+// @version         0.2.0
+// @include         explorer.exe
+// @architecture    x86-64
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lwindowscodecs -luuid
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Start Picture
+
+In Settings, paste the full path of a PNG or JPG and save. Windows Explorer's
+**Copy as path** works too. Move the pointer over Start once to show the new
+picture. A square transparent PNG usually looks clearest at taskbar size.
+Clear the path or disable the mod to restore the Windows logo.
+
+Automatic cleanup recognizes a light gray checkerboard baked into a picture.
+It clears matching background connected to the edges before resizing the icon.
+Turn it off if a checker pattern is part of your design.
+
+Targets the native Windows 11 x64 taskbar. Windows updates can change its
+internal button template or symbol. Enable Windhawk debug logging to diagnose
+a missing symbol or unreadable file.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- imagePath: ""
+  $name: Picture file
+  $description: Paste the full path of a PNG or JPG on this computer.
+- size: 24
+  $name: Picture size
+  $description: Size in logical pixels, from 12 to 40. The picture keeps its proportions.
+- keepCheckerboard: false
+  $name: Keep checkerboard background
+  $description: Turn on to skip automatic transparency for white and light gray checkerboards.
+*/
+// ==/WindhawkModSettings==
+
+#include <windhawk_utils.h>
+#include <wincodec.h>
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+#undef GetCurrentTime
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.UI.Composition.h>
+#include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Media.Imaging.h>
+
+namespace {
+using namespace winrt::Windows::UI::Xaml;
+namespace Core = winrt::Windows::UI::Core;
+
+struct Picture {
+    UINT width = 0, height = 0;
+    std::vector<BYTE> pixels;
+};
+
+// Require two light neutral shades alternating in both directions. A white
+// canvas, a striped border or a transparent PNG should pass through untouched.
+bool ClearCheckerboard(Picture& image) {
+    int w = image.width, h = image.height;
+    if (std::min(w, h) < 12) return false;
+    std::vector<BYTE> gray(w * h);
+    int histogram[256]{};
+    for (int i = 0; i < w * h; ++i) {
+        const BYTE* p = image.pixels.data() + i * 4;
+        if (p[3] != 255) return false;
+        auto [low, high] = std::minmax({p[0], p[1], p[2]});
+        if (low >= 155 && high - low <= 22) {
+            gray[i] = (p[0] + 2 * p[1] + p[2]) / 4;
+            if (i < w || i >= w * (h - 1) || i % w == 0 || i % w == w - 1)
+                ++histogram[gray[i]];
+        }
+    }
+    auto peak = [&](int begin, int end) {
+        return int(std::max_element(histogram + begin, histogram + end) - histogram);
+    };
+    int light = peak(242, 256);
+    int dark = peak(165, light - 8);
+    if (std::min(histogram[dark], histogram[light]) < (w + h) / 10) return false;
+
+    // Estimate tile size from complete runs along all four borders.
+    int maxTile = std::min(w, h) / 3;
+    std::vector<int> runs(maxTile + 1);
+    auto scan = [&](int start, int step, int count) {
+        int last = 0, run = 0;
+        for (int j = 0; j < count; ++j) {
+            int value = gray[start + j * step];
+            int tone = value == 0 ? 0 : (2 * value > light + dark ? 1 : -1);
+            if (tone != last) {
+                if (tone && last && run >= 2 && run <= maxTile) ++runs[run];
+                run = 0;
+                last = tone;
+            }
+            ++run;
+        }
+    };
+    scan(0, 1, w);
+    scan(w * (h - 1), 1, w);
+    scan(0, w, h);
+    scan(w - 1, w, h);
+    int tile = int(std::max_element(runs.begin(), runs.end()) - runs.begin());
+    if (runs[tile] < 4) return false;
+
+    int matches = 0, samples = 0;
+    int step = std::max(1, tile / 3);
+    int tolerance = std::min(7, (light - dark) / 3);
+    auto toneAt = [&](int i) {
+        if (std::abs(gray[i] - light) <= tolerance) return 1;
+        if (std::abs(gray[i] - dark) <= tolerance) return -1;
+        return 0;
+    };
+    for (int y = 0; y < h - tile; y += step) {
+        for (int x = 0; x < w - tile; x += step) {
+            int i = y * w + x;
+            int a = toneAt(i), b = toneAt(i + tile);
+            int c = toneAt(i + tile * w), d = toneAt(i + tile * w + tile);
+            if (!a || !b || !c || !d) continue;
+            ++samples;
+            if (a == d && b == c && a == -b) ++matches;
+        }
+    }
+    if (matches < 8 || matches * 10 < samples * 7) return false;
+
+    // Flood only from the perimeter so white details inside a logo survive.
+    std::vector<int> pending;
+    auto visit = [&](int i) {
+        if (gray[i] < dark - 8) return;
+        gray[i] = 0;
+        std::fill_n(image.pixels.data() + i * 4, 4, 0);
+        pending.push_back(i);
+    };
+    for (int x = 0; x < w; ++x) {
+        visit(x);
+        visit((h - 1) * w + x);
+    }
+    for (int y = 0; y < h; ++y) {
+        visit(y * w);
+        visit(y * w + w - 1);
+    }
+    while (!pending.empty()) {
+        int i = pending.back();
+        pending.pop_back();
+        if (i >= w) visit(i - w);
+        if (i < w * (h - 1)) visit(i + w);
+        if (i % w) visit(i - 1);
+        if (i % w != w - 1) visit(i + 1);
+    }
+    return true;
+}
+
+Picture ScalePicture(IWICImagingFactory* factory, IWICBitmapSource* source, UINT maxSize) {
+    UINT w, h;
+    winrt::check_hresult(source->GetSize(&w, &h));
+    if (!w || !h || w > INT_MAX || h > INT_MAX) throw winrt::hresult_invalid_argument();
+    const UINT longest = std::max(w, h);
+    const UINT limit = std::min(maxSize, longest);
+    Picture result;
+    result.width = std::max(1u, static_cast<UINT>(MulDiv(w, limit, longest)));
+    result.height = std::max(1u, static_cast<UINT>(MulDiv(h, limit, longest)));
+    winrt::com_ptr<IWICBitmapScaler> scaler;
+    winrt::check_hresult(factory->CreateBitmapScaler(scaler.put()));
+    winrt::check_hresult(scaler->Initialize(source, result.width,
+        result.height, WICBitmapInterpolationModeFant));
+    winrt::com_ptr<IWICFormatConverter> converter;
+    winrt::check_hresult(factory->CreateFormatConverter(converter.put()));
+    winrt::check_hresult(converter->Initialize(scaler.get(), GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+    const UINT stride = result.width * 4;
+    result.pixels.resize(stride * result.height);
+    winrt::check_hresult(converter->CopyPixels(nullptr, stride,
+        static_cast<UINT>(result.pixels.size()), result.pixels.data()));
+    return result;
+}
+
+Picture ReadPicture(const std::wstring& path, bool automatic = true) {
+    winrt::com_ptr<IWICImagingFactory> factory;
+    winrt::check_hresult(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+        CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put())));
+    winrt::com_ptr<IWICBitmapDecoder> decoder;
+    winrt::check_hresult(factory->CreateDecoderFromFilename(path.c_str(), nullptr,
+        GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.put()));
+    winrt::com_ptr<IWICBitmapFrameDecode> frame;
+    winrt::check_hresult(decoder->GetFrame(0, frame.put()));
+    if (!automatic) return ScalePicture(factory.get(), frame.get(), 160);
+    auto image = ScalePicture(factory.get(), frame.get(), 1536);
+    bool cleaned = ClearCheckerboard(image);
+    if (std::max(image.width, image.height) <= 160) return image;
+    if (!cleaned) return ScalePicture(factory.get(), frame.get(), 160);
+    winrt::com_ptr<IWICBitmap> bitmap;
+    winrt::check_hresult(factory->CreateBitmapFromMemory(image.width, image.height,
+        GUID_WICPixelFormat32bppPBGRA, image.width * 4, static_cast<UINT>(image.pixels.size()),
+        image.pixels.data(), bitmap.put()));
+    return ScalePicture(factory.get(), bitmap.get(), 160);
+}
+
+Picture picture;
+int pictureSize;
+std::atomic_bool stopping;
+HANDLE stopEvent, moduleWorker;
+
+FrameworkElement FindIcon(const DependencyObject& parent) {
+    using Tree = Media::VisualTreeHelper;
+    for (int i = 0, count = Tree::GetChildrenCount(parent); i < count; ++i) {
+        auto child = Tree::GetChild(parent, i);
+        auto element = child.try_as<FrameworkElement>();
+        if (element && element.Name() == L"Icon" &&
+            std::wstring_view(winrt::get_class_name(element)).ends_with(L".AnimatedVisualPlayer")) {
+            return element;
+        }
+        if (auto nested = FindIcon(child)) return nested;
+    }
+    return nullptr;
+}
+
+struct Replacement {
+    Core::CoreDispatcher dispatcher;
+    winrt::weak_ref<FrameworkElement> icon;
+    winrt::weak_ref<Controls::Image> image;
+    bool wasVisible;
+};
+std::vector<Replacement> replacements;
+std::recursive_mutex replacementLock;
+
+void Restore(const Replacement& entry) {
+    if (auto icon = entry.icon.get()) {
+        Hosting::ElementCompositionPreview::GetElementVisual(icon).IsVisible(entry.wasVisible);
+    }
+    if (auto image = entry.image.get()) {
+        auto parent = Media::VisualTreeHelper::GetParent(image).try_as<Controls::Panel>();
+        uint32_t index;
+        if (parent && parent.Children().IndexOf(image, index)) parent.Children().RemoveAt(index);
+    }
+}
+
+void ShowPicture(const FrameworkElement& icon) {
+    DependencyObject slot = icon;
+    Controls::Panel panel{nullptr};
+    while (auto parent = Media::VisualTreeHelper::GetParent(slot)) {
+        panel = parent.try_as<Controls::Panel>();
+        if (panel) break;
+        // Stay inside this button's template even if a newer layout is unfamiliar.
+        if (parent.try_as<Controls::Control>()) return;
+        slot = parent;
+    }
+    if (!panel) return;
+    std::lock_guard lock(replacementLock);
+    if (stopping) return;
+    const auto dispatcher = icon.Dispatcher();
+    for (auto it = replacements.begin(); it != replacements.end();) {
+        if (it->dispatcher != dispatcher) { ++it; continue; }
+        auto existing = it->icon.get();
+        if (existing == icon && it->image.get()) return;
+        if (!existing || existing == icon || !existing.XamlRoot()) {
+            Restore(*it);
+            it = replacements.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    Media::Imaging::WriteableBitmap bitmap(picture.width, picture.height);
+    auto buffer = bitmap.PixelBuffer();
+    std::copy(picture.pixels.begin(), picture.pixels.end(), buffer.data());
+    bitmap.Invalidate();
+    Controls::Image image;
+    image.Source(bitmap);
+    image.Width(pictureSize);
+    image.Height(pictureSize);
+    image.Stretch(Media::Stretch::Uniform);
+    image.HorizontalAlignment(HorizontalAlignment::Center);
+    image.VerticalAlignment(VerticalAlignment::Center);
+    image.IsHitTestVisible(false);
+    Automation::AutomationProperties::SetAccessibilityView(image, Automation::Peers::AccessibilityView::Raw);
+    if (panel.try_as<Controls::Grid>()) {
+        auto cell = slot.as<FrameworkElement>();
+        Controls::Grid::SetRow(image, Controls::Grid::GetRow(cell));
+        Controls::Grid::SetColumn(image, Controls::Grid::GetColumn(cell));
+        Controls::Grid::SetRowSpan(image, Controls::Grid::GetRowSpan(cell));
+        Controls::Grid::SetColumnSpan(image, Controls::Grid::GetColumnSpan(cell));
+    }
+
+    auto visual = Hosting::ElementCompositionPreview::GetElementVisual(icon);
+    replacements.push_back({dispatcher, winrt::make_weak(icon), winrt::make_weak(image), visual.IsVisible()});
+    try {
+        panel.Children().Append(image);
+        visual.IsVisible(false);
+    } catch (...) {
+        Restore(replacements.back());
+        replacements.pop_back();
+        throw;
+    }
+}
+
+using UpdateState = void(WINAPI*)(void*);
+UpdateState originalUpdate;
+
+void WINAPI UpdateButton(void* self) {
+    originalUpdate(self);
+    static thread_local bool updating;
+    if (stopping || updating) return;
+    updating = true;
+    try {
+        // The XAML element is the second interface of ExperienceToggleButton.
+        // This shell-specific interface layout is also used by m417z's Start button colorizer.
+        FrameworkElement button{nullptr};
+        auto element = static_cast<IUnknown**>(self)[1];
+        if (element && SUCCEEDED(element->QueryInterface(winrt::guid_of<FrameworkElement>(),
+                                                         winrt::put_abi(button))) &&
+            Automation::AutomationProperties::GetAutomationId(button) == L"StartButton") {
+            if (auto icon = FindIcon(button)) ShowPicture(icon);
+        }
+    } catch (...) {
+        Wh_Log(L"Could not apply the Start picture (0x%08X)", winrt::to_hresult().value);
+    }
+    updating = false;
+}
+
+HMODULE TaskbarModule() {
+    if (auto module = GetModuleHandleW(L"Taskbar.View.dll")) return module;
+    return GetModuleHandleW(L"ExplorerExtensions.dll");
+}
+
+bool HookButton(HMODULE module) {
+    WindhawkUtils::SYMBOL_HOOK hooks[] = {{
+        {L"protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateVisualStates(void)"},
+        &originalUpdate, UpdateButton
+    }};
+    return WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks));
+}
+
+DWORD WINAPI WaitForTaskbar(void*) {
+    do {
+        if (auto module = TaskbarModule()) {
+            if (HookButton(module)) Wh_ApplyHookOperations();
+            break;
+        }
+    } while (WaitForSingleObject(stopEvent, 500) == WAIT_TIMEOUT);
+    return 0;
+}
+} // namespace
+
+BOOL Wh_ModInit() {
+    auto setting = WindhawkUtils::StringSetting::make(L"imagePath");
+    std::wstring path(setting.get());
+    if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"')
+        path = path.substr(1, path.size() - 2);
+    if (path.empty()) return TRUE;
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    try {
+        picture = ReadPicture(path, !Wh_GetIntSetting(L"keepCheckerboard"));
+    } catch (...) {
+        Wh_Log(L"Could not read picture (0x%08X)", winrt::to_hresult().value);
+    }
+    if (SUCCEEDED(apartment)) CoUninitialize();
+    if (picture.pixels.empty()) return TRUE;
+    pictureSize = std::clamp(Wh_GetIntSetting(L"size"), 12, 40);
+    if (auto module = TaskbarModule()) return HookButton(module);
+    stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    return stopEvent != nullptr;
+}
+
+void Wh_ModAfterInit() {
+    if (stopEvent) moduleWorker = CreateThread(nullptr, 0, WaitForTaskbar, nullptr, 0, nullptr);
+}
+
+void Wh_ModBeforeUninit() {
+    stopping = true;
+    if (stopEvent) {
+        SetEvent(stopEvent);
+        if (moduleWorker) {
+            WaitForSingleObject(moduleWorker, INFINITE);
+            CloseHandle(moduleWorker);
+        }
+        CloseHandle(stopEvent);
+    }
+    std::vector<Replacement> pending;
+    {
+        std::lock_guard lock(replacementLock);
+        pending.swap(replacements);
+    }
+    for (auto& entry : pending) {
+        try {
+            if (entry.dispatcher.HasThreadAccess()) Restore(entry);
+            else entry.dispatcher.RunAsync(Core::CoreDispatcherPriority::Normal,
+                [entry] { Restore(entry); }).get();
+        } catch (...) {
+            Wh_Log(L"Could not restore a Start button (0x%08X)", winrt::to_hresult().value);
+        }
+    }
+}
+
+BOOL Wh_ModSettingsChanged(BOOL* reload) {
+    *reload = TRUE;
+    return TRUE;
+}
